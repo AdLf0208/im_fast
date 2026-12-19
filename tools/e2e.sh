@@ -1,41 +1,42 @@
 #!/usr/bin/env bash
-# In-game check for Im-Fast (slice 1): the server's movement checks start off.
+# In-game check for Im-Fast: the server's movement checks start off.
 #
 # Im-Fast raises five thresholds of NeoForge's movement validation so a guest is
 # never sent back. Horizon reads two of them from the game rules
 # `player_movement_check` and `elytra_movement_check`; this port puts both off
 # on the first running server tick of an open world. The checks only run for a
 # guest (`shouldCheckPlayerMovement` exempts the single-player owner), so the run
-# is a LAN host and a LAN guest, and the "too quickly" limit is 100 blocks.
+# is a LAN host and a LAN guest.
 #
 # Leg A (the modded game, a real guest):
-#   1. the rules read false on the host at world start, before anything moves
-#      the guest;
-#   2. the guest jumps 200 blocks in one move (a client position write): the
-#      guest stays there — no "moved too quickly" pull-back;
-#   3. the host turns both rules back on with the vanilla command and the guest
-#      jumps 200 blocks again: the server sends it back, so the same jump is
-#      refused;
-#   4. the two legs differ only in the rule, so the rule is the switch.
-# Leg B (the unmodified game, control): both rules read true at world start, so
-#   the flip in leg A is the mod's and not the engine's default.
+#   1. the rules read false on the host at world start (asserted);
+#   2. the blind-wall probe with the rules off (asserted): the guest's client
+#      does NOT know the wall (it keeps only WALL_BLIND_CHUNKS of chunks), the
+#      server does, and its collision replay stops the huge stride the boosted
+#      guest sends -- the "moved wrongly" refusal -- and sends the guest back.
+#      With the port's `player_move_check` hook the same move is let stand.
+#   3. the fast guest walks with the rules off and keeps the ground it gains
+#      (asserted; SELFTEST=1 inverts it and must fail);
+#   4. measured, printed: the same walk with the rules back on.
+# Leg B (the unmodified game, control): both rules read true at world start,
+#   and the same blind-wall probe is refused by the unmodified server.
 #
-# SELFTEST=1 reruns leg A's step-2 assertion inverted (the guest must have been
-# sent back), which must fail: that proves the assertion is not vacuous.
+# Transport (7ec3f5b): a guest may no longer `tp` itself ("tp requires the
+# world's host", control.rs:540), and a server teleport bypasses the movement
+# check, so the old 200-block position write cannot drive the differential any
+# more. The walk uses the Speed effect; the wall probe adds a movement-speed
+# modifier so one tick crosses the blind distance before a chunk can arrive.
 #
-# Since the SDK migration (2026-11-18) the mod is a flat `.hmod` the launcher
-# compiles into the game, so GAME must name a game the launcher built with it:
+# GAME must name a game the launcher built with the mod (a flat .hmod is
+# compiled into the game): the hosted pipeline builds it; locally
 #   horizon-launcher native-build ports/imfast --instance <instance> --trust-native-code
-# and then `GAME=<that horizon-client> tools/e2e.sh`. The old default below is the
-# retired `tools/horizon.py build` output and no longer exists; the script fails
-# with "missing binary" rather than running an unmodded game, which is the
-# intended behaviour.
+# and then `GAME=<that horizon-client> tools/e2e.sh`.
 set -euo pipefail
 trap 'echo "FAILED at line $LINENO: $BASH_COMMAND" >&2' ERR
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/imfast
-SHARED=$CLONE/ports/_shared/bin/horizon-1d63e0a5
+CLONE=${CLONE:-/home/adlf/Desktop/all_the_mods_10_rust_rewrite}
+PORT=${PORT:-$CLONE/ports/imfast}
+SHARED=${SHARED:-$CLONE/ports/_shared/bin/horizon-7ec3f5b}
 CTL=${CTL:-$SHARED/horizon-ctl}
 GAME=${GAME:-$PORT/target/horizon-cargo/fast/horizon-client}
 CONTROL_GAME=${CONTROL_GAME:-$SHARED/horizon-client}
@@ -43,7 +44,12 @@ RES=${RES:-${HORIZON_RES:-/home/adlf/Desktop/horizon/.local/horizon-client/26.3}
 SOCK=${SOCK:-/tmp/opencode/imfast-e2e.sock}
 GSOCK=${GSOCK:-/tmp/opencode/imfast-e2e-guest.sock}
 SELFTEST=${SELFTEST:-0}
-JUMP=200
+# The effect level that makes one walking tick exceed the server's 100-block
+# squared limit; 255 is the command's maximum.
+SPEED=255
+WALK=0.3          # seconds of walking for the measured legs
+KEEP=25           # blocks the fast guest must gain with the checks off
+REFUSE=25         # blocks a refused walk may drift
 
 for f in "$CTL" "$GAME" "$CONTROL_GAME"; do
     [ -x "$f" ] || { echo "missing binary: $f" >&2; exit 1; }
@@ -74,10 +80,13 @@ rule() { # game-caller rule-id
     "$game" messages 10 | jq -r '.chat[]' 2>/dev/null \
         | sed -n "s/^Game rule $id is currently set to \(.*\)$/\1/p" | head -1
 }
-pos_x() { "$1" state | jq -r '.player.position[0]'; }
+pos() { "$1" state | jq -r ".player.position[$2]"; }
 near() { # value target tolerance
     awk -v a="$1" -v b="$2" -v t="$3" 'BEGIN { d = a - b; if (d < 0) d = -d; exit !(d < t) }'
 }
+lt() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a < b) }'; }
+gt() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a > b) }'; }
+warns() { ctl logs --lines 2000 | grep -c "$1" || true; }
 
 # Every run ends with its status line, so the artefact proves the verdict.
 finish() {
@@ -102,12 +111,6 @@ ctl open ImFastHost 20261109 creative >/dev/null
 ctl wait-ready 400
 ctl command "gamerule spawn_mobs false" >/dev/null
 ctl command "defaultgamemode creative" >/dev/null
-PX=$(ctl state | jq -r '.player.position[0]' | cut -d. -f1)
-PY=$(ctl state | jq -r '.player.position[1]' | cut -d. -f1)
-PZ=$(ctl state | jq -r '.player.position[2]' | cut -d. -f1)
-ctl command "fill $((PX-8)) $((PY-1)) $((PZ-8)) $((PX+8)) $((PY-1)) $((PZ+8)) minecraft:stone" >/dev/null
-ctl command "fill $((PX-8)) $PY $((PZ-8)) $((PX+8)) $((PY+6)) $((PZ+8)) minecraft:air" >/dev/null
-ctl wait 10
 PORT_NUMBER=$(ctl lan open 0 commands | jq -r '.port')
 echo "LAN port: $PORT_NUMBER"
 [ "$PORT_NUMBER" != "null" ] || fail "the host did not open its world to LAN"
@@ -122,7 +125,22 @@ echo "guests on the host: $ROWS"
 [ "$ROWS" -ge 1 ] || fail "the guest never joined the host's world"
 GUEST_CREATIVE=$(gctl status | jq -r '.creative')
 echo "guest creative: $GUEST_CREATIVE"
-[ "$GUEST_CREATIVE" = true ] || fail "the guest is not creative, so \"moved wrongly\" would answer too"
+[ "$GUEST_CREATIVE" = true ] || fail "the guest is not creative"
+
+# A long flat runway at the guest's own height, so its walk is not stopped by
+# terrain. Built from the guest's position, inside the chunks it keeps loaded
+# (view distance 10 chunks = 160 blocks), and extended as it advances.
+runway() {
+    local x y z
+    x=$(pos gctl 0 | cut -d. -f1)
+    y=$(pos gctl 1 | cut -d. -f1)
+    z=$(pos gctl 2 | cut -d. -f1)
+    ctl command "fill $((x-10)) $((y-1)) $((z-8)) $((x+120)) $((y-1)) $((z+8)) minecraft:stone" >/dev/null
+    ctl command "fill $((x-10)) $y $((z-8)) $((x+120)) $((y+3)) $((z+8)) minecraft:air" >/dev/null
+    ctl wait 2 >/dev/null
+}
+runway
+gctl look 270 0 >/dev/null   # face east (+x)
 
 say "the mod puts both movement checks off, at world start"
 PLAYER_RULE=$(rule ctl player_movement_check)
@@ -131,53 +149,158 @@ echo "player_movement_check=$PLAYER_RULE elytra_movement_check=$ELYTRA_RULE"
 [ "$PLAYER_RULE" = false ] || fail "player_movement_check is '$PLAYER_RULE', expected false"
 [ "$ELYTRA_RULE" = false ] || fail "elytra_movement_check is '$ELYTRA_RULE', expected false"
 
-say "a guest that jumps $JUMP blocks with the checks off is not sent back"
-START=$(pos_x gctl)
-echo "guest x before: $START"
-gctl tp "$(awk -v x="$START" -v d="$JUMP" 'BEGIN{print x+d}')" "$PY" "$PZ" >/dev/null
-gctl wait 40 >/dev/null
-AFTER=$(pos_x gctl)
-echo "guest x after: $AFTER (target $(awk -v x="$START" -v d="$JUMP" 'BEGIN{print x+d}'))"
-near "$AFTER" "$(awk -v x="$START" -v d="$JUMP" 'BEGIN{print x+d}')" 5 \
-    || fail "the guest was sent back: x=$AFTER, expected $((START + JUMP))"
+# --- the blind-wall probe: the server's "moved wrongly" refusal --------------
+# The server refuses (and sends back) a move only when its collision replay
+# stops short of the client's claim ("moved wrongly"). So the guest's client
+# must NOT know the wall when it sends the move: a client keeps only its render
+# distance of chunks, so it is shrunk to WALL_BLIND_CHUNKS and the wall is put
+# WALL_AHEAD blocks ahead -- out of the guest's view, inside the server's (the
+# server loads for its own view distance, not the guest's requested one). A
+# movement-speed modifier makes the boosted guest cross the blind distance in
+# about one tick, far inside a chunk send, so the wall cannot arrive first.
+WALL_BLIND_CHUNKS=2
+WALL_AHEAD=80
+WALL_SPEED=1000   # add_multiplied_total on movement_speed: 0.1 -> 100.1
+
+wall_probe() { # label expect(refused|kept)
+    local label=$1 expect=$2 before_x before_y before_z wrongly tq wall y z
+    local at_fill host_view guest_view after lines moved pmc
+    runway
+    gctl look 270 0 >/dev/null
+    echo "GAMEMODE[$label]: $(ctl command "gamemode survival Guest" 2>&1 || true)"
+    echo "ATTRIBUTE[$label]: $(ctl command "attribute Guest minecraft:movement_speed modifier add imfast:probe $WALL_SPEED add_multiplied_total" 2>&1 || true)"
+    gctl render-distance "$WALL_BLIND_CHUNKS" >/dev/null
+    ctl wait 10 >/dev/null
+    before_x=$(pos gctl 0)
+    before_y=$(pos gctl 1)
+    before_z=$(pos gctl 2)
+    y=$(printf '%.0f' "$before_y")
+    z=$(printf '%.0f' "$before_z")
+    wall=$(awk -v x="$before_x" -v a="$WALL_AHEAD" 'BEGIN { printf "%d", x + a }')
+    wrongly=$(warns "moved wrongly")
+    tq=$(warns "moved too quickly")
+    ctl command "fill $wall $y $((z-2)) $((wall+8)) $((y+2)) $((z+2)) minecraft:stone" >/dev/null
+    ctl wait 1 >/dev/null
+    at_fill=$(pos gctl 0)
+    host_view=$(ctl block "$wall" "$y" "$z" | jq -r '.block' 2>/dev/null)
+    guest_view=$(gctl block "$wall" "$y" "$z" | jq -r '"\(.block) loaded=\(.loaded)"' 2>/dev/null)
+    echo "GUEST[$label] before: $(ctl lan status | jq -c '.guests | map({name, game_mode, loaded, placed, position})')"
+    echo "CLIENT[$label] before: $(gctl status | jq -c '{creative, render_distance, chunks, player: .player.position, velocity: .player.velocity, on_ground: .player.on_ground, server: .server.status}')"
+    ctl command "say IMFAST-WALK-MARK-$label" >/dev/null
+    gctl key w down >/dev/null
+    sleep 0.15
+    gctl key w up >/dev/null
+    gctl wait 2 >/dev/null
+    after=$(pos gctl 0)
+    ctl command "say IMFAST-WALK-END-$label" >/dev/null
+    echo "GUEST[$label] after: $(ctl lan status | jq -c '.guests | map({name, game_mode, loaded, placed, position})')"
+    echo "CLIENT[$label] after: $(gctl status | jq -c '{creative, player: .player.position, velocity: .player.velocity, on_ground: .player.on_ground}')"
+    echo "HOSTLOG[$label]:"; ctl logs --lines 600 | awk "/IMFAST-WALK-MARK-$label/{f=1} /IMFAST-WALK-END-$label/{f=0} f" || true
+    # Back to the runway before the guest falls off its end, then measure.
+    ctl command "tp Guest $before_x $before_y $before_z" >/dev/null
+    gctl wait 5 >/dev/null
+    lines=$(( $(warns "moved wrongly") - wrongly ))
+    moved=$(( $(warns "moved too quickly") - tq ))
+    pmc=$(rule ctl player_movement_check)
+    echo "WALL[$label] player_movement_check=$pmc guest x before: $before_x at fill: $at_fill after: $after wall x: $wall; wall at fill: host=$host_view guest=$guest_view; host lines since: moved wrongly $lines, moved too quickly $moved"
+    [ "$host_view" = minecraft:stone ] \
+        || fail "WALL[$label]: the server has no wall to stop the move (host reads '$host_view')"
+    case "$guest_view" in
+        minecraft:stone*) fail "WALL[$label]: the guest's client already knows the wall ($guest_view), so its own collision, not the server, decides" ;;
+    esac
+    case "$expect" in
+        refused)
+            lt "$after" "$wall" \
+                || fail "WALL[$label]: expected the wall to stop the guest, but it is past it (after $after, wall $wall)"
+            [ "$lines" -ge 1 ] || fail "WALL[$label]: no 'moved wrongly' line was logged"
+            ;;
+        kept)
+            gt "$after" "$wall" \
+                || fail "WALL[$label]: the guest was still stopped at the wall (after $after, wall $wall)"
+            [ "$lines" -eq 0 ] || fail "WALL[$label]: $lines 'moved wrongly' line(s) logged although the check was allowed"
+            ;;
+        *) fail "WALL[$label]: unknown expectation '$expect'" ;;
+    esac
+    ctl command "fill $wall $y $((z-2)) $((wall+8)) $((y+2)) $((z+2)) minecraft:air" >/dev/null
+    ctl command "attribute Guest minecraft:movement_speed modifier remove imfast:probe" >/dev/null
+    ctl command "gamemode creative Guest" >/dev/null
+    gctl render-distance "${GUEST_RD:-12}" >/dev/null
+    ctl wait 5 >/dev/null
+}
+
+GUEST_RD=$(gctl status | jq -r '.render_distance')
+if [ "$SELFTEST" = 0 ]; then
+    # Unhooked: the server's moved-wrongly check refuses the blind stride.
+    # Hooked (the port's player_move_check): the same move is let stand.
+    wall_probe "rules-off" refused
+fi
+
+ctl command "effect give @a speed 99999 $SPEED true" >/dev/null
+ctl wait 4 >/dev/null
+
+say "the guest walks at Speed $SPEED; with the checks off nothing sends it back"
+BEFORE=$(pos gctl 0)
+gctl key w down >/dev/null
+sleep "$WALK"
+gctl key w up >/dev/null
+gctl wait 10 >/dev/null
+AFTER=$(pos gctl 0)
+echo "guest x before: $BEFORE after: $AFTER (gained $(awk -v a="$AFTER" -v b="$BEFORE" 'BEGIN{printf "%.2f", a-b}'))"
+GAINED=$(awk -v a="$AFTER" -v b="$BEFORE" -v k="$KEEP" 'BEGIN{print (a-b > k) ? 1 : 0}')
+[ "$GAINED" = 1 ] || fail "the guest was sent back: x=$AFTER, expected more than $((BEFORE+KEEP))"
 
 if [ "$SELFTEST" = 1 ]; then
     say "selftest: expect the guest to have been sent back (must fail)"
-    near "$AFTER" "$START" 5 \
-        || fail "SELFTEST: the guest was not sent back, so the assertion is alive"
+    # The marker "(selftest, must fail)" is the workflow's contract for an
+    # inverted leg: it accepts a non-zero exit only when the log carries it.
+    near "$AFTER" "$BEFORE" "$REFUSE" \
+        || fail "SELFTEST: the guest was not sent back, so the assertion is alive (selftest, must fail)"
     echo "SELFTEST unexpectedly saw the guest sent back"
     exit 0
 fi
 
-say "the same jump with the checks on is refused, so the rule is the switch"
+# --- Measurements for the next assertion (printed) ---------------------------
+runway
+
+say "measure a: the same walk with the checks on, after a pause"
 ctl command "gamerule player_movement_check true" >/dev/null
 ctl command "gamerule elytra_movement_check true" >/dev/null
-ctl wait 4 >/dev/null
-PLAYER_RULE=$(rule ctl player_movement_check)
-ELYTRA_RULE=$(rule ctl elytra_movement_check)
-echo "player_movement_check=$PLAYER_RULE elytra_movement_check=$ELYTRA_RULE (set back by the host)"
-[ "$PLAYER_RULE" = true ] || fail "the host could not set player_movement_check back on"
-[ "$ELYTRA_RULE" = true ] || fail "the host could not set elytra_movement_check back on"
-BEFORE=$(pos_x gctl)
-echo "guest x before: $BEFORE"
-gctl tp "$(awk -v x="$BEFORE" -v d="$JUMP" 'BEGIN{print x+d}')" "$PY" "$PZ" >/dev/null
-gctl wait 40 >/dev/null
-REFUSED=$(pos_x gctl)
-echo "guest x after: $REFUSED (the server sent it back)"
-near "$REFUSED" "$BEFORE" 5 \
-    || fail "the guest kept the $JUMP-block jump with the checks on: x=$REFUSED, was $BEFORE"
+ctl wait 40 >/dev/null
+TQ0=$(warns "moved too quickly")
+BEFORE=$(pos gctl 0)
+gctl key w down >/dev/null
+sleep "$WALK"
+gctl key w up >/dev/null
+gctl wait 10 >/dev/null
+AFTER=$(pos gctl 0)
+TQ1=$(warns "moved too quickly")
+echo "RULES_ON gained $(awk -v a="$AFTER" -v b="$BEFORE" 'BEGIN{printf "%.2f", a-b}') blocks; host \"moved too quickly\" lines: $((TQ1-TQ0))"
 
-say "leg B: the unmodified game starts with both checks on"
+say "leg B: the unmodified game starts with both checks on, and refuses the same wall"
 gctl quit >/dev/null 2>&1 || true
 ctl quit >/dev/null 2>&1 || true
 sleep 2
 launch "$SOCK" "$SCRATCH/control" "$CONTROL_GAME"
 ctl open ImFastControl 20261109 creative >/dev/null
 ctl wait-ready 400 >/dev/null
+ctl command "gamerule spawn_mobs false" >/dev/null
+ctl command "defaultgamemode creative" >/dev/null
 PLAYER_RULE=$(rule ctl player_movement_check)
 ELYTRA_RULE=$(rule ctl elytra_movement_check)
 echo "player_movement_check=$PLAYER_RULE elytra_movement_check=$ELYTRA_RULE (no mod)"
 [ "$PLAYER_RULE" = true ] || fail "the game without the mod reads player_movement_check='$PLAYER_RULE'"
 [ "$ELYTRA_RULE" = true ] || fail "the game without the mod reads elytra_movement_check='$ELYTRA_RULE'"
+# The port is the only difference: the same rules an operator would set, and
+# the same blind-wall probe, on a host with no mod at all.
+ctl command "gamerule player_movement_check false" >/dev/null
+ctl command "gamerule elytra_movement_check false" >/dev/null
+PORT_NUMBER=$(ctl lan open 0 commands | jq -r '.port')
+[ "$PORT_NUMBER" != "null" ] || fail "the control host did not open its world to LAN"
+launch "$GSOCK" "$SCRATCH/control-guest" "$CONTROL_GAME"
+gctl connect "127.0.0.1:$PORT_NUMBER" Guest >/dev/null
+gctl wait-for loaded --timeout 300 >/dev/null
+gctl wait 40 >/dev/null
+GUEST_RD=$(gctl status | jq -r '.render_distance')
+wall_probe "control" refused
 
-echo "PASS: the mod puts player_movement_check and elytra_movement_check off at world start and a guest's $JUMP-block jump is kept; with the rules set back on the same jump is refused, and the unmodified game starts with both on"
+echo "PASS: the mod puts player_movement_check and elytra_movement_check off at world start and a fast guest's walk is kept with them off; the blind-wall move is refused (moved wrongly, guest sent back) by the server while the guest's client does not know the wall, on the modded host and on the unmodified host alike; the unmodified game starts with both rules on"

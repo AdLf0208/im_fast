@@ -25,6 +25,15 @@ pub fn off_lines() -> Vec<String> {
     RULES.iter().map(|rule| set_rule(rule, false)).collect()
 }
 
+/// The lines that put both movement checks back on, in [`RULES`] order.
+///
+/// The rules are saved with the world, so the mod restores the vanilla value when its
+/// session ends: removing the mod, or reopening the world without it, then finds the
+/// checks on (the review fix for the first release, which left them off).
+pub fn restore_lines() -> Vec<String> {
+    RULES.iter().map(|rule| set_rule(rule, true)).collect()
+}
+
 /// What is left to do for the open world.
 ///
 /// The rules are saved with the world, so they are set once per open, on the
@@ -50,6 +59,12 @@ impl Applied {
         }
         self.epoch = Some(epoch);
         Some(off_lines())
+    }
+
+    /// The lines that put the rules back when the server stops, or `None` when this
+    /// session never changed them. The state is cleared, so a later open starts fresh.
+    pub fn on_stopping(&mut self) -> Option<Vec<String>> {
+        self.epoch.take().map(|_| restore_lines())
     }
 }
 
@@ -96,5 +111,40 @@ mod tests {
         assert_eq!(applied.on_tick(7, true), Some(off_lines()));
         assert_eq!(applied.on_tick(8, true), Some(off_lines()));
         assert_eq!(applied.on_tick(8, true), None);
+    }
+
+    #[test]
+    fn the_checks_are_turned_back_on_by_their_two_rules() {
+        assert_eq!(
+            restore_lines(),
+            [
+                "gamerule player_movement_check true",
+                "gamerule elytra_movement_check true",
+            ]
+        );
+    }
+
+    #[test]
+    fn stopping_a_session_that_changed_the_rules_restores_them_once() {
+        let mut applied = Applied::new();
+        assert_eq!(applied.on_tick(7, true), Some(off_lines()));
+        assert_eq!(applied.on_stopping(), Some(restore_lines()));
+        assert_eq!(applied.on_stopping(), None);
+    }
+
+    #[test]
+    fn stopping_a_session_that_never_changed_the_rules_restores_nothing() {
+        let mut applied = Applied::new();
+        assert_eq!(applied.on_stopping(), None);
+        assert_eq!(applied.on_tick(7, false), None);
+        assert_eq!(applied.on_stopping(), None);
+    }
+
+    #[test]
+    fn a_session_that_restored_its_rules_turns_them_off_again_on_the_next_open() {
+        let mut applied = Applied::new();
+        assert_eq!(applied.on_tick(7, true), Some(off_lines()));
+        assert_eq!(applied.on_stopping(), Some(restore_lines()));
+        assert_eq!(applied.on_tick(8, true), Some(off_lines()));
     }
 }

@@ -16,7 +16,7 @@ pub mod runtime;
 
 use std::sync::Mutex;
 
-use mod_api::{self, Hooks, ServerHost, ServerTickEvent, ServerTickPhase};
+use mod_api::{self, Hooks, ServerHost, ServerStoppingEvent, ServerTickEvent, ServerTickPhase};
 
 /// The mod has no settings: it holds the open world whose rules it already put off.
 #[derive(Default)]
@@ -50,6 +50,24 @@ impl Hooks for Mod {
         // A line the console answers `not set` for changes nothing: `gamerule`
         // fails when the rule already holds the wanted value, which is the end
         // state this wants, so the answer is not checked.
+        for line in &lines {
+            let _ = host.commands().run_command(line);
+        }
+    }
+
+    /// The end of the session: put both rules back, so the saved world does not keep the
+    /// mod's change after it is removed or reopened without it.
+    fn server_stopping(&self, host: &mut dyn ServerHost, _: &mut ServerStoppingEvent) {
+        let lines = {
+            let mut applied = self
+                .applied
+                .lock()
+                .expect("the movement-check state lock is held for one pure call");
+            applied.on_stopping()
+        };
+        let Some(lines) = lines else {
+            return;
+        };
         for line in &lines {
             let _ = host.commands().run_command(line);
         }

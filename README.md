@@ -20,12 +20,12 @@ Upstream: [Gabriel-Hiss/Im-Fast](https://github.com/Gabriel-Hiss/Im-Fast) — li
   world (the engine's own switches for Im-Fast's player 100 and elytra 300 "moved too
   quickly" limits), and switched back on when the session stops so the saved world keeps
   the vanilla values.
+- The player's "moved wrongly" limit (Im-Fast's 0.0625) is let stand through the
+  `player_move_check` hook: a move the server's collision replay stopped short of the
+  client's claim is allowed instead of sending the guest back.
 
 ## Not yet ported
 
-- The player "moved wrongly" limit (Im-Fast's 0.0625): the `player_move_check` hook is
-  stamped and can allow it, but no in-game transport at this pin can make the server
-  refuse the move deterministically, so the behaviour cannot be proven yet.
 - Both vehicle limits (100 "moved too quickly" and 0.0625 "moved wrongly"): the vehicle
   move path asks no hook and reads no rule; `vehicle_moved` only hears the move.
 
@@ -58,7 +58,9 @@ tools/             the e2e scenario
 
 - Build: `cargo horizon-mod build` (packages; it does not compile against the game).
 - Test: `cargo test`, `cargo clippy --all-targets -- -D warnings`.
-- In game: the harness scenario is `tools/e2e.sh` (host + LAN guest).
+- In game: the harness scenario is `tools/e2e.sh` (host + LAN guest): the guest is made
+  blind to a wall (its render distance is 2 chunks) while the server has it, and its
+  boosted stride through it is let stand with the port, refused without it.
 
 This repository is generated from the campaign's port at `ports/imfast/`; the port's own
 `notes.md` is the full record (decisions, traps, evidence).

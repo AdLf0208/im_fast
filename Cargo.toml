@@ -7,7 +7,7 @@
 #
 # Cargo's name and version are not the mod's identity: horizon-mod.toml is.
 name = "imfast"
-version = "0.2.0"
+version = "0.2.3"
 edition = "2024"
 license = "MIT"
 description = "Im-Fast for Horizon: the server's movement checks start off"

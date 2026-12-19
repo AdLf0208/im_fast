@@ -55,8 +55,7 @@ pub enum Refusal {
 /// maximum, so exactly that refusal is allowed; the speed limits are the two
 /// game rules in [`RULES`], and the clipped-into-block check is left alone.
 pub fn allows(reason: Refusal) -> bool {
-    let _ = reason;
-    todo!("the moved-wrongly allow is not implemented yet")
+    matches!(reason, Refusal::Wrongly)
 }
 
 /// What is left to do for the open world.

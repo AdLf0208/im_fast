@@ -171,9 +171,27 @@ WALL_BLIND_CHUNKS=2
 WALL_AHEAD=80
 WALL_SPEED=1000   # add_multiplied_total on movement_speed: 0.1 -> 100.1
 
+# Does the hub take a guest's ordinary move at all? The wall probe's conclusion
+# depends on it: an ignored move and a refused one both keep the server's
+# position, and only a taken one moves it.
+slow_walk() {
+    local sx0 sx1 cx0 cx1
+    runway
+    gctl look 270 0 >/dev/null
+    sx0=$(server_x); cx0=$(pos gctl 0)
+    gctl key w down >/dev/null
+    sleep 1
+    gctl key w up >/dev/null
+    gctl wait 5 >/dev/null
+    sx1=$(server_x); cx1=$(pos gctl 0)
+    echo "SLOW walk server x: $sx0 -> $sx1 client x: $cx0 -> $cx1"
+    gt "$sx1" "$sx0" \
+        || fail "the server did not take the guest's slow walk (server x $sx0 -> $sx1): no move of this guest reaches the hub"
+}
+
 wall_probe() { # label expect(refused|kept)
-    local label=$1 expect=$2 before_x before_y before_z wrongly tq wall y z
-    local at_fill host_view guest_view after lines moved pmc sx0 sx1
+    local label=$1 expect=$2 before_x before_y before_z wall y z
+    local at_fill host_view guest_view after lines moved pmc sx0 sx1 section
     runway
     gctl look 270 0 >/dev/null
     echo "GAMEMODE[$label]: $(ctl command "gamemode survival Guest" 2>&1 || true)"
@@ -187,22 +205,26 @@ wall_probe() { # label expect(refused|kept)
     y=$(printf '%.0f' "$before_y")
     z=$(printf '%.0f' "$before_z")
     wall=$(awk -v x="$before_x" -v a="$WALL_AHEAD" 'BEGIN { printf "%d", x + a }')
-    wrongly=$(warns "moved wrongly")
-    tq=$(warns "moved too quickly")
     ctl command "fill $wall $y $((z-2)) $((wall+8)) $((y+2)) $((z+2)) minecraft:stone" >/dev/null
     ctl wait 1 >/dev/null
     at_fill=$(pos gctl 0)
     host_view=$(ctl block "$wall" "$y" "$z" | jq -r '.block' 2>/dev/null)
     guest_view=$(gctl block "$wall" "$y" "$z" | jq -r '"\(.block) loaded=\(.loaded)"' 2>/dev/null)
     echo "CLIENT[$label] before: $(gctl status | jq -c '{screen, creative, render_distance, chunks, player: .player.position}')"
+    # The host's own lines are attributed to this walk by markers in the log: a
+    # plain before/after count also catches the guest's slide after the keys are
+    # released, and the log is flushed on the server thread, not when we count.
+    ctl command "say IMFAST-WALK-START-$label" >/dev/null
     gctl key w down >/dev/null
     sleep 0.15
     gctl key w up >/dev/null
     gctl wait 5 >/dev/null
+    ctl command "say IMFAST-WALK-END-$label" >/dev/null
     after=$(pos gctl 0)
     sx1=$(server_x)
-    lines=$(( $(warns "moved wrongly") - wrongly ))
-    moved=$(( $(warns "moved too quickly") - tq ))
+    section=$(awk "/IMFAST-WALK-START-$label/{f=1;next} /IMFAST-WALK-END-$label/{f=0} f" "$HOSTLOG_FILE" 2>/dev/null || true)
+    lines=$(printf '%s\n' "$section" | grep -c "moved wrongly" || true)
+    moved=$(printf '%s\n' "$section" | grep -c "moved too quickly" || true)
     pmc=$(rule ctl player_movement_check)
     echo "WALL[$label] player_movement_check=$pmc guest x client before: $before_x at fill: $at_fill after: $after; server before: $sx0 after: $sx1 wall x: $wall; wall at fill: host=$host_view guest=$guest_view; host lines since: moved wrongly $lines, moved too quickly $moved"
     echo "HOSTLOG[$label] tail:"; tail -n 40 "$HOSTLOG_FILE" 2>/dev/null || true
@@ -236,23 +258,11 @@ wall_probe() { # label expect(refused|kept)
 
 GUEST_RD=$(gctl status | jq -r '.render_distance')
 if [ "$SELFTEST" = 0 ]; then
-    # Does the hub take a guest's ordinary move at all? (The wall probe's
-    # conclusion depends on it: an ignored move and a refused one both keep
-    # the server's position, and only a taken one moves it.)
     say "a slow walk: the server takes the guest's own move"
-    runway
-    gctl look 270 0 >/dev/null
-    SX0=$(server_x); CX0=$(pos gctl 0)
-    gctl key w down >/dev/null
-    sleep 1
-    gctl key w up >/dev/null
-    gctl wait 5 >/dev/null
-    SX1=$(server_x); CX1=$(pos gctl 0)
-    echo "SLOW walk server x: $SX0 -> $SX1 client x: $CX0 -> $CX1"
-    gt "$SX1" "$SX0" || fail "the server did not take the guest's slow walk (server x $SX0 -> $SX1): no move of this guest reaches the hub"
-    # Unhooked: the server's moved-wrongly check refuses the blind stride.
-    # Hooked (the port's player_move_check): the same move is let stand.
-    wall_probe "rules-off" refused
+    slow_walk
+    # The port's player_move_check lets the moved-wrongly refusal stand: the
+    # guest's blind stride through the wall is committed.
+    wall_probe "rules-off" kept
 fi
 
 ctl command "effect give @a speed 99999 $SPEED true" >/dev/null
@@ -321,6 +331,9 @@ gctl connect "127.0.0.1:$PORT_NUMBER" Guest >/dev/null
 gctl wait-for loaded --timeout 300 >/dev/null
 gctl wait 40 >/dev/null
 GUEST_RD=$(gctl status | jq -r '.render_distance')
+slow_walk
+# Without the port's hook the same blind stride is refused (moved wrongly) and
+# the guest is sent back: the port is the only difference between the hosts.
 wall_probe "control" refused
 
-echo "PASS: the mod puts player_movement_check and elytra_movement_check off at world start and a fast guest's walk is kept with them off; the blind-wall move is refused (moved wrongly, guest sent back) by the server while the guest's client does not know the wall, on the modded host and on the unmodified host alike; the unmodified game starts with both rules on"
+echo "PASS: the mod puts player_movement_check and elytra_movement_check off at world start and a fast guest's walk is kept with them off; the blind-wall move is let stand by the port's player_move_check hook (moved wrongly allowed) while the unmodified host refuses it (moved wrongly, guest sent back), with the guest's client unaware of the wall in both; the unmodified game starts with both rules on"

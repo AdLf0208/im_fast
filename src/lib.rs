@@ -9,14 +9,17 @@
 //! The rules are what [`runtime`] decides; this file is the glue that runs them at
 //! the end of the open's first running server tick, which is where
 //! `Commands::run_command` is allowed (no player's state is swapped in there,
-//! unlike inside a player's hook). The other three constants (the two "moved
-//! wrongly" checks and the vehicle's 100) have no rule yet; `notes.md` carries the
-//! gap.
+//! unlike inside a player's hook). The player's "moved wrongly" check is the
+//! `player_move_check` hook, which asks whether a refused move may stand; the
+//! vehicle checks have no hook yet; `notes.md` carries the gap.
 pub mod runtime;
 
 use std::sync::Mutex;
 
-use mod_api::{self, Hooks, ServerHost, ServerStoppingEvent, ServerTickEvent, ServerTickPhase};
+use mod_api::{
+    self, Flow, Hooks, LoopContext, MoveFail, PlayerMoveCheckEvent, ServerHost,
+    ServerStoppingEvent, ServerTickEvent, ServerTickPhase,
+};
 
 /// The mod has no settings: it holds the open world whose rules it already put off.
 #[derive(Default)]
@@ -52,6 +55,25 @@ impl Hooks for Mod {
         // state this wants, so the answer is not checked.
         for line in &lines {
             let _ = host.commands().run_command(line);
+        }
+    }
+
+    /// The server is about to refuse a guest's move: let the "moved wrongly" one
+    /// stand (Im-Fast's 0.0625 constant), and nothing else. `Flow::Cancel` is the
+    /// contract's way of setting `allow`.
+    fn player_move_check(&self, _: &dyn LoopContext, event: &mut PlayerMoveCheckEvent<'_>) -> Flow {
+        let reason = match event.reason {
+            MoveFail::TooQuickly => runtime::Refusal::TooQuickly,
+            MoveFail::Wrongly => runtime::Refusal::Wrongly,
+            MoveFail::ClippedIntoBlock => runtime::Refusal::ClippedIntoBlock,
+            // The enum is `#[non_exhaustive]`: a check this port has no ruling on
+            // is left as the server decided it.
+            _ => return Flow::Continue,
+        };
+        if runtime::allows(reason) {
+            Flow::Cancel
+        } else {
+            Flow::Continue
         }
     }
 

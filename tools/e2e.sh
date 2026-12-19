@@ -185,7 +185,8 @@ wall_probe() { # label expect(refused|kept)
     host_view=$(ctl block "$wall" "$y" "$z" | jq -r '.block' 2>/dev/null)
     guest_view=$(gctl block "$wall" "$y" "$z" | jq -r '"\(.block) loaded=\(.loaded)"' 2>/dev/null)
     echo "GUEST[$label] before: $(ctl lan status | jq -c '.guests | map({name, game_mode, loaded, placed, position})')"
-    echo "CLIENT[$label] before: $(gctl status | jq -c '{creative, render_distance, chunks, player: .player.position, velocity: .player.velocity, on_ground: .player.on_ground, server: .server.status}')"
+    echo "CLIENT[$label] before: $(gctl status | jq -c '{screen, creative, render_distance, chunks, player: .player.position, velocity: .player.velocity, on_ground: .player.on_ground, server: .server.status}')"
+    echo "GUESTLOG[$label] before:"; gctl logs --lines 30 || true
     ctl command "say IMFAST-WALK-MARK-$label" >/dev/null
     gctl key w down >/dev/null
     sleep 0.15
@@ -194,8 +195,9 @@ wall_probe() { # label expect(refused|kept)
     after=$(pos gctl 0)
     ctl command "say IMFAST-WALK-END-$label" >/dev/null
     echo "GUEST[$label] after: $(ctl lan status | jq -c '.guests | map({name, game_mode, loaded, placed, position})')"
-    echo "CLIENT[$label] after: $(gctl status | jq -c '{creative, player: .player.position, velocity: .player.velocity, on_ground: .player.on_ground}')"
-    echo "HOSTLOG[$label]:"; ctl logs --lines 600 | awk "/IMFAST-WALK-MARK-$label/{f=1} /IMFAST-WALK-END-$label/{f=0} f" || true
+    echo "CLIENT[$label] after: $(gctl status | jq -c '{screen, creative, player: .player.position, velocity: .player.velocity, on_ground: .player.on_ground}')"
+    echo "GUESTLOG[$label] after:"; gctl logs --lines 120 || true
+    echo "HOSTLOG[$label]:"; ctl logs --lines 200 || true
     # Back to the runway before the guest falls off its end, then measure.
     ctl command "tp Guest $before_x $before_y $before_z" >/dev/null
     gctl wait 5 >/dev/null

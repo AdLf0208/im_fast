@@ -191,9 +191,18 @@ slow_walk() {
 
 wall_probe() { # label expect(refused|kept)
     local label=$1 expect=$2 before_x before_y before_z wall y z
-    local at_fill host_view guest_view after lines moved pmc sx0 sx1 section
+    local at_fill host_view guest_view after lines moved pmc sx0 sx1 section from_line
+    local ground_x ground_y ground_z px pz
     runway
     gctl look 270 0 >/dev/null
+    ground_x=$(pos gctl 0); ground_y=$(pos gctl 1); ground_z=$(pos gctl 2)
+    px=$(printf '%.0f' "$ground_x"); pz=$(printf '%.0f' "$ground_z")
+    # A flat platform high in the air: once the guest is past the wall it slides
+    # off into open air, so no later collision can be counted as this walk's.
+    ctl command "fill $((px-10)) 199 $((pz-8)) $((px+180)) 199 $((pz+8)) minecraft:stone" >/dev/null
+    ctl command "fill $((px-10)) 200 $((pz-8)) $((px+180)) 203 $((pz+8)) minecraft:air" >/dev/null
+    ctl command "tp Guest $px 200 $pz" >/dev/null
+    ctl wait 10 >/dev/null
     echo "GAMEMODE[$label]: $(ctl command "gamemode survival Guest" 2>&1 || true)"
     echo "ATTRIBUTE[$label]: $(ctl command "attribute Guest minecraft:movement_speed modifier add imfast:probe $WALL_SPEED add_multiplied_total" 2>&1 || true)"
     gctl render-distance "$WALL_BLIND_CHUNKS" >/dev/null
@@ -211,24 +220,25 @@ wall_probe() { # label expect(refused|kept)
     host_view=$(ctl block "$wall" "$y" "$z" | jq -r '.block' 2>/dev/null)
     guest_view=$(gctl block "$wall" "$y" "$z" | jq -r '"\(.block) loaded=\(.loaded)"' 2>/dev/null)
     echo "CLIENT[$label] before: $(gctl status | jq -c '{screen, creative, render_distance, chunks, player: .player.position}')"
-    # The host's own lines are attributed to this walk by markers in the log: a
-    # plain before/after count also catches the guest's slide after the keys are
-    # released, and the log is flushed on the server thread, not when we count.
-    ctl command "say IMFAST-WALK-START-$label" >/dev/null
+    # The host's own lines are attributed to this walk by the log's position
+    # at its start (the markers are not logged by this logger): a plain
+    # before/after count would also catch the guest's slide after the keys are
+    # released, and the game flushes the log on the server thread, not when we
+    # count it.
+    from_line=$(wc -l < "$HOSTLOG_FILE" 2>/dev/null || echo 0)
     gctl key w down >/dev/null
     sleep 0.15
     gctl key w up >/dev/null
-    gctl wait 5 >/dev/null
-    ctl command "say IMFAST-WALK-END-$label" >/dev/null
     after=$(pos gctl 0)
     sx1=$(server_x)
-    section=$(awk "/IMFAST-WALK-START-$label/{f=1;next} /IMFAST-WALK-END-$label/{f=0} f" "$HOSTLOG_FILE" 2>/dev/null || true)
+    ctl command "tp Guest $ground_x $ground_y $ground_z" >/dev/null
+    ctl wait 10 >/dev/null
+    section=$(tail -n "+$((from_line+1))" "$HOSTLOG_FILE" 2>/dev/null || true)
     lines=$(printf '%s\n' "$section" | grep -c "moved wrongly" || true)
     moved=$(printf '%s\n' "$section" | grep -c "moved too quickly" || true)
     pmc=$(rule ctl player_movement_check)
-    echo "WALL[$label] player_movement_check=$pmc guest x client before: $before_x at fill: $at_fill after: $after; server before: $sx0 after: $sx1 wall x: $wall; wall at fill: host=$host_view guest=$guest_view; host lines since: moved wrongly $lines, moved too quickly $moved"
-    echo "HOSTLOG[$label] tail:"; tail -n 40 "$HOSTLOG_FILE" 2>/dev/null || true
-    echo "GUESTLOG[$label] tail:"; tail -n 40 "$GUESTLOG_FILE" 2>/dev/null || true
+    echo "WALL[$label] player_movement_check=$pmc guest x client before: $before_x at fill: $at_fill after: $after; server before: $sx0 after: $sx1 wall x: $wall; wall at fill: host=$host_view guest=$guest_view; host lines in the walk: moved wrongly $lines, moved too quickly $moved"
+    echo "WINDOW[$label]: $(printf '%s\n' "$section" | grep -c . || true) line(s); the movement ones:"; printf '%s\n' "$section" | grep "moved" || true
     [ "$host_view" = minecraft:stone ] \
         || fail "WALL[$label]: the server has no wall to stop the move (host reads '$host_view')"
     case "$guest_view" in
@@ -248,7 +258,6 @@ wall_probe() { # label expect(refused|kept)
             ;;
         *) fail "WALL[$label]: unknown expectation '$expect'" ;;
     esac
-    ctl command "tp Guest $before_x $before_y $before_z" >/dev/null
     ctl command "fill $wall $y $((z-2)) $((wall+8)) $((y+2)) $((z+2)) minecraft:air" >/dev/null
     ctl command "attribute Guest minecraft:movement_speed modifier remove imfast:probe" >/dev/null
     ctl command "gamemode creative Guest" >/dev/null

@@ -108,14 +108,20 @@ finish() {
 }
 trap finish EXIT
 
+# The launch reply names the running game's log (a per-launch hashed path);
+# the stub beside the socket only holds the startup. Keep it for `warns`.
+LAUNCH_REPLY=""
 launch() { # socket home binary
     local socket=$1 home=$2 binary=$3
-    HORIZON_HOME=$home "$CTL" --socket "$socket" launch \
-        --game "$binary" --headless --resources "$RES" --no-pause
+    LAUNCH_REPLY=$(HORIZON_HOME=$home "$CTL" --socket "$socket" launch \
+        --game "$binary" --headless --resources "$RES" --no-pause)
+    printf '%s\n' "$LAUNCH_REPLY"
 }
+launched_log() { printf '%s\n' "$LAUNCH_REPLY" | jq -r '.log // empty'; }
 
 say "leg A: a LAN host with the mod, and a guest"
 launch "$SOCK" "$SCRATCH/host" "$GAME"
+HOSTLOG_FILE=$(launched_log)
 ctl open ImFastHost 20261109 creative >/dev/null
 ctl wait-ready 400
 ctl command "gamerule spawn_mobs false" >/dev/null
@@ -125,6 +131,7 @@ echo "LAN port: $PORT_NUMBER"
 [ "$PORT_NUMBER" != "null" ] || fail "the host did not open its world to LAN"
 
 launch "$GSOCK" "$SCRATCH/guest" "$GAME"
+GUESTLOG_FILE=$(launched_log)
 gctl connect "127.0.0.1:$PORT_NUMBER" Guest >/dev/null
 gctl wait-for loaded --timeout 300 >/dev/null
 gctl wait 40 >/dev/null
@@ -320,6 +327,7 @@ gctl quit >/dev/null 2>&1 || true
 ctl quit >/dev/null 2>&1 || true
 sleep 2
 launch "$SOCK" "$SCRATCH/control" "$CONTROL_GAME"
+HOSTLOG_FILE=$(launched_log)
 ctl open ImFastControl 20261109 creative >/dev/null
 ctl wait-ready 400 >/dev/null
 ctl command "gamerule spawn_mobs false" >/dev/null
@@ -336,6 +344,7 @@ ctl command "gamerule elytra_movement_check false" >/dev/null
 PORT_NUMBER=$(ctl lan open 0 commands | jq -r '.port')
 [ "$PORT_NUMBER" != "null" ] || fail "the control host did not open its world to LAN"
 launch "$GSOCK" "$SCRATCH/control-guest" "$CONTROL_GAME"
+GUESTLOG_FILE=$(launched_log)
 gctl connect "127.0.0.1:$PORT_NUMBER" Guest >/dev/null
 gctl wait-for loaded --timeout 300 >/dev/null
 gctl wait 40 >/dev/null

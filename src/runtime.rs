@@ -34,6 +34,31 @@ pub fn restore_lines() -> Vec<String> {
     RULES.iter().map(|rule| set_rule(rule, true)).collect()
 }
 
+/// The three server move checks a guest's move can be refused by
+/// (`MoveFail`), as this port names them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// `moved too quickly!`: the move covers more ground than the packet limit
+    /// (Im-Fast's 100, or 300 gliding -- the two game rules in [`RULES`]).
+    TooQuickly,
+    /// `moved wrongly!`: the blocks stopped the move short of the client's claim
+    /// (Im-Fast's 0.0625 distance).
+    Wrongly,
+    /// The move would put the player's box into a block it did not already
+    /// touch (no Im-Fast constant).
+    ClippedIntoBlock,
+}
+
+/// Whether the port lets a move the server refused for `reason` stand.
+///
+/// Im-Fast's fourth constant raises the "moved wrongly" distance to the
+/// maximum, so exactly that refusal is allowed; the speed limits are the two
+/// game rules in [`RULES`], and the clipped-into-block check is left alone.
+pub fn allows(reason: Refusal) -> bool {
+    let _ = reason;
+    todo!("the moved-wrongly allow is not implemented yet")
+}
+
 /// What is left to do for the open world.
 ///
 /// The rules are saved with the world, so they are set once per open, on the
@@ -76,6 +101,13 @@ mod tests {
     fn a_rule_line_is_the_console_command_that_sets_it() {
         assert_eq!(set_rule("pvp", true), "gamerule pvp true");
         assert_eq!(set_rule("pvp", false), "gamerule pvp false");
+    }
+
+    #[test]
+    fn the_moved_wrongly_check_is_the_one_let_stand() {
+        assert!(allows(Refusal::Wrongly));
+        assert!(!allows(Refusal::TooQuickly));
+        assert!(!allows(Refusal::ClippedIntoBlock));
     }
 
     #[test]

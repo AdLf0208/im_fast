@@ -86,7 +86,16 @@ near() { # value target tolerance
 }
 lt() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a < b) }'; }
 gt() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a > b) }'; }
-warns() { ctl logs --lines 2000 | grep -c "$1" || true; }
+# The game writes its log beside its control socket (`horizon-ctl launch`
+# replies with that path); `horizon-ctl logs` looks under XDG_DATA_HOME and
+# finds nothing in this harness, so every earlier count of a server line here
+# was a false zero. Read the file the game actually writes.
+HOSTLOG_FILE=${HOSTLOG_FILE:-${SOCK%.sock}.log}
+GUESTLOG_FILE=${GUESTLOG_FILE:-${GSOCK%.sock}.log}
+warns() { grep -c "$1" "$HOSTLOG_FILE" 2>/dev/null || true; }
+# The host's own record of the guest's position: what the server accepted, not
+# what the client predicted (at high speed the client runs far ahead of it).
+server_x() { ctl lan status | jq -r '.guests[] | select(.name=="Guest") | .position[0]' | head -1; }
 
 # Every run ends with its status line, so the artefact proves the verdict.
 finish() {
@@ -164,7 +173,7 @@ WALL_SPEED=1000   # add_multiplied_total on movement_speed: 0.1 -> 100.1
 
 wall_probe() { # label expect(refused|kept)
     local label=$1 expect=$2 before_x before_y before_z wrongly tq wall y z
-    local at_fill host_view guest_view after lines moved pmc
+    local at_fill host_view guest_view after lines moved pmc sx0 sx1
     runway
     gctl look 270 0 >/dev/null
     echo "GAMEMODE[$label]: $(ctl command "gamemode survival Guest" 2>&1 || true)"
@@ -174,6 +183,7 @@ wall_probe() { # label expect(refused|kept)
     before_x=$(pos gctl 0)
     before_y=$(pos gctl 1)
     before_z=$(pos gctl 2)
+    sx0=$(server_x)
     y=$(printf '%.0f' "$before_y")
     z=$(printf '%.0f' "$before_z")
     wall=$(awk -v x="$before_x" -v a="$WALL_AHEAD" 'BEGIN { printf "%d", x + a }')
@@ -184,45 +194,39 @@ wall_probe() { # label expect(refused|kept)
     at_fill=$(pos gctl 0)
     host_view=$(ctl block "$wall" "$y" "$z" | jq -r '.block' 2>/dev/null)
     guest_view=$(gctl block "$wall" "$y" "$z" | jq -r '"\(.block) loaded=\(.loaded)"' 2>/dev/null)
-    echo "GUEST[$label] before: $(ctl lan status | jq -c '.guests | map({name, game_mode, loaded, placed, position})')"
-    echo "CLIENT[$label] before: $(gctl status | jq -c '{screen, creative, render_distance, chunks, player: .player.position, velocity: .player.velocity, on_ground: .player.on_ground, server: .server.status}')"
-    echo "GUESTLOG[$label] before:"; gctl logs --lines 30 || true
-    ctl command "say IMFAST-WALK-MARK-$label" >/dev/null
+    echo "CLIENT[$label] before: $(gctl status | jq -c '{screen, creative, render_distance, chunks, player: .player.position}')"
     gctl key w down >/dev/null
     sleep 0.15
     gctl key w up >/dev/null
-    gctl wait 2 >/dev/null
-    after=$(pos gctl 0)
-    ctl command "say IMFAST-WALK-END-$label" >/dev/null
-    echo "GUEST[$label] after: $(ctl lan status | jq -c '.guests | map({name, game_mode, loaded, placed, position})')"
-    echo "CLIENT[$label] after: $(gctl status | jq -c '{screen, creative, player: .player.position, velocity: .player.velocity, on_ground: .player.on_ground}')"
-    echo "GUESTLOG[$label] after:"; gctl logs --lines 120 || true
-    echo "HOSTLOG[$label]:"; ctl logs --lines 200 || true
-    # Back to the runway before the guest falls off its end, then measure.
-    ctl command "tp Guest $before_x $before_y $before_z" >/dev/null
     gctl wait 5 >/dev/null
+    after=$(pos gctl 0)
+    sx1=$(server_x)
     lines=$(( $(warns "moved wrongly") - wrongly ))
     moved=$(( $(warns "moved too quickly") - tq ))
     pmc=$(rule ctl player_movement_check)
-    echo "WALL[$label] player_movement_check=$pmc guest x before: $before_x at fill: $at_fill after: $after wall x: $wall; wall at fill: host=$host_view guest=$guest_view; host lines since: moved wrongly $lines, moved too quickly $moved"
+    echo "WALL[$label] player_movement_check=$pmc guest x client before: $before_x at fill: $at_fill after: $after; server before: $sx0 after: $sx1 wall x: $wall; wall at fill: host=$host_view guest=$guest_view; host lines since: moved wrongly $lines, moved too quickly $moved"
+    echo "HOSTLOG[$label] tail:"; tail -n 40 "$HOSTLOG_FILE" 2>/dev/null || true
+    echo "GUESTLOG[$label] tail:"; tail -n 40 "$GUESTLOG_FILE" 2>/dev/null || true
     [ "$host_view" = minecraft:stone ] \
         || fail "WALL[$label]: the server has no wall to stop the move (host reads '$host_view')"
     case "$guest_view" in
         minecraft:stone*) fail "WALL[$label]: the guest's client already knows the wall ($guest_view), so its own collision, not the server, decides" ;;
     esac
+    case "$sx1" in ''|null) fail "WALL[$label]: the host has no record of the guest after the walk" ;; esac
     case "$expect" in
         refused)
-            lt "$after" "$wall" \
-                || fail "WALL[$label]: expected the wall to stop the guest, but it is past it (after $after, wall $wall)"
+            lt "$sx1" "$wall" \
+                || fail "WALL[$label]: the server's guest is past the wall (server x $sx1, wall $wall): the move was not stopped"
             [ "$lines" -ge 1 ] || fail "WALL[$label]: no 'moved wrongly' line was logged"
             ;;
         kept)
-            gt "$after" "$wall" \
-                || fail "WALL[$label]: the guest was still stopped at the wall (after $after, wall $wall)"
+            gt "$sx1" "$wall" \
+                || fail "WALL[$label]: the server's guest did not get past the wall (server x $sx1, wall $wall)"
             [ "$lines" -eq 0 ] || fail "WALL[$label]: $lines 'moved wrongly' line(s) logged although the check was allowed"
             ;;
         *) fail "WALL[$label]: unknown expectation '$expect'" ;;
     esac
+    ctl command "tp Guest $before_x $before_y $before_z" >/dev/null
     ctl command "fill $wall $y $((z-2)) $((wall+8)) $((y+2)) $((z+2)) minecraft:air" >/dev/null
     ctl command "attribute Guest minecraft:movement_speed modifier remove imfast:probe" >/dev/null
     ctl command "gamemode creative Guest" >/dev/null
@@ -232,6 +236,20 @@ wall_probe() { # label expect(refused|kept)
 
 GUEST_RD=$(gctl status | jq -r '.render_distance')
 if [ "$SELFTEST" = 0 ]; then
+    # Does the hub take a guest's ordinary move at all? (The wall probe's
+    # conclusion depends on it: an ignored move and a refused one both keep
+    # the server's position, and only a taken one moves it.)
+    say "a slow walk: the server takes the guest's own move"
+    runway
+    gctl look 270 0 >/dev/null
+    SX0=$(server_x); CX0=$(pos gctl 0)
+    gctl key w down >/dev/null
+    sleep 1
+    gctl key w up >/dev/null
+    gctl wait 5 >/dev/null
+    SX1=$(server_x); CX1=$(pos gctl 0)
+    echo "SLOW walk server x: $SX0 -> $SX1 client x: $CX0 -> $CX1"
+    gt "$SX1" "$SX0" || fail "the server did not take the guest's slow walk (server x $SX0 -> $SX1): no move of this guest reaches the hub"
     # Unhooked: the server's moved-wrongly check refuses the blind stride.
     # Hooked (the port's player_move_check): the same move is let stand.
     wall_probe "rules-off" refused
